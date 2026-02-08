@@ -82,7 +82,7 @@ def main(
     batches = create_batch(dataset, args.batch_size)
     tokenizer, model = load_model(args)
 
-    if args.adapter == "LoRA" or args.adapter == "DoRA":
+    if (args.adapter == "LoRA" or args.adapter == "DoRA"):
         print("Merge LoRA/DoRA weights into the original weights")
         key_list = [(key,module) for key, module in model.model.named_modules()]
         for key,module in key_list:
@@ -250,53 +250,39 @@ def load_model(args) -> tuple:
     tokenizer.pad_token_id = (
         0  # unk. we want this to be different from the eos token
     )
-    if device == "cuda":
-        model = AutoModelForCausalLM.from_pretrained(
-            base_model,
-            load_in_8bit=load_8bit,
-            torch_dtype=torch.float16,
-            device_map="auto",
-            trust_remote_code=True,
-        ) # fix zwq
-        model = PeftModel.from_pretrained(
-            model,
-            lora_weights,
-            torch_dtype=torch.float16,
-            device_map={"":0}
-        )
-    elif device == "mps":
-        model = AutoModelForCausalLM.from_pretrained(
-            base_model,
-            device_map={"": device},
-            torch_dtype=torch.float16,
-        )
-        model = PeftModel.from_pretrained(
-            model,
-            lora_weights,
-            device_map={"": device},
-            torch_dtype=torch.float16,
-        )
-    else:
-        model = AutoModelForCausalLM.from_pretrained(
-            base_model, device_map={"": device}, low_cpu_mem_usage=True
-        )
-        model = PeftModel.from_pretrained(
-            model,
-            lora_weights,
-            device_map={"": device},
-        )
+    
+    # 공통 로딩 로직 (모든 디바이스에서 float16을 기본으로 사용)
+    model = AutoModelForCausalLM.from_pretrained(
+        base_model,
+        load_in_8bit=load_8bit,
+        torch_dtype=torch.float16, # float16으로 통일
+        device_map="auto" if device == "cuda" else {"": device}, # device_map은 디바이스에 따라
+        trust_remote_code=True,
+    ) # fix zwq
+    
+    # Manually load the adapter to handle the pickle error and attribute error
+    from peft import AdmmLoraConfig, PeftModel, set_peft_model_state_dict
+    import os
+    from safetensors import safe_open # safetensors 임포트 추가
 
-        # unwind broken decapoda-research config
-        model.config.pad_token_id = tokenizer.pad_token_id = 0  # unk
-        model.config.bos_token_id = 1
-        model.config.eos_token_id = 2
+    config = AdmmLoraConfig.from_pretrained(lora_weights)
+    model = PeftModel(model, config)
+    
+    adapter_weights_path = os.path.join(lora_weights, "adapter_model.bin")
+    
+    # safetensors 파일을 로드
+    adapters_weights = torch.load(adapter_weights_path, map_location="cpu")
 
-        if not load_8bit:
-            model.half()  # seems to fix bugs for some users.
+    set_peft_model_state_dict(model, adapters_weights)
+    
+    model = model.half() # 모델 전체를 float16으로 강제 변환 (제거)
 
-        model.eval()
-        if torch.__version__ >= "2" and sys.platform != "win32":
-            model = torch.compile(model)
+    # PyTorch 2.0 이상 및 비-Windows 환경에서 컴파일
+    if torch.__version__ >= "2" and sys.platform != "win32":
+        model = torch.compile(model)
+
+    model = model.to(torch.device("cuda" if torch.cuda.is_available() else "cpu"))
+    model.eval()
 
     return tokenizer, model
 

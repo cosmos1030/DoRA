@@ -40,6 +40,8 @@ from .tuners import (
     LoraModel,
     DoraConfig,
     DoraModel,
+    AdmmLoraConfig,
+    AdmmLoraModel,
     BottleneckConfig,
     BottleneckModel,
     PrefixEncoder,
